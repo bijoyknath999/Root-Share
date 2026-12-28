@@ -2,11 +2,12 @@
   var $ = function(s) { return document.querySelector(s); };
 
   var READ_SIZE = 1048576;          // bytes read from disk at a time
-  var MAX_CHUNK = 65536;            // largest message that is safe between all browsers
-  var BUFFER_HIGH = 4194304;
-  var BUFFER_LOW = 1048576;
+  var MAX_CHUNK = 262144;           // capped further by what the other browser accepts
+  var BUFFER_HIGH = 12582912;       // browsers refuse to queue more than 16 MB
+  var BUFFER_LOW = 4194304;
   var COALESCE_SIZE = 16777216;     // in-memory fallback: chunks are folded into a Blob this often
-  var ACK_EVERY = 4194304;          // receiver reports how much it has stored
+  var ACK_EVERY = 1048576;          // receiver reports how much it has stored
+  var WRITE_SIZE = 1048576;         // chunks are gathered up to this before a disk write
   var SEND_WINDOW = 33554432;       // sender never runs further ahead than this
   var LISTED_FOR = 180000;          // a room stays listed while its phone is in another app
   var MAX_DEVICES = 8;
@@ -49,6 +50,7 @@
   var wakeLock = null;
   var roomsSnapshot = null;
   var disk = null;          // promise: can received files go straight to disk?
+  var batch = [];           // transfers counted in the summary line
 
   function randomString(n) {
     var chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -83,7 +85,7 @@
   async function openDisk() {
     try {
       if (!navigator.storage || !navigator.storage.getDirectory || !window.Worker) return false;
-      worker = new Worker('store-worker.js?v=3');
+      worker = new Worker('store-worker.js?v=5');
       worker.onmessage = function(e) {
         var call = workerCalls[e.data.ref];
         if (!call) return;
@@ -413,6 +415,8 @@
     objectUrls.forEach(function(u) { URL.revokeObjectURL(u); });
     objectUrls = [];
     $('#transferList').textContent = '';
+    batch = [];
+    renderStats();
     $('#roomInfo').style.display = 'none';
     $('#transferSection').style.display = 'none';
     $('.connection-section').style.display = 'block';
@@ -437,6 +441,83 @@
       else if (!peer.missingSince) peer.missingSince = Date.now();
       else if (Date.now() - peer.missingSince > GONE_AFTER) dropPeer(peer);
     });
+  }
+
+  // ---------- Same network check ----------
+
+  // Addresses that only work inside a local network (.local names are resolved by the LAN).
+  function isLocalAddress(a) {
+    return /\.local$/i.test(a) || /^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a) ||
+      /^(fe80|f[cd][0-9a-f]{2}):/i.test(a);
+  }
+
+  // What identifies a network from outside: the whole IPv4 address, or the IPv6 /64 prefix.
+  function publicNetwork(candidate) {
+    var address = String(candidate || '').split(' ')[4];
+    if (!address || isLocalAddress(address)) return '';
+    if (address.indexOf(':') === -1) return address;
+    var halves = address.toLowerCase().split('::');
+    var head = halves[0] ? halves[0].split(':') : [];
+    var tail = halves[1] ? halves[1].split(':') : [];
+    while (halves.length > 1 && head.length + tail.length < 8) head.push('0');
+    return head.concat(tail).slice(0, 4).map(function(g) { return parseInt(g, 16).toString(16); }).join(':');
+  }
+
+  // 'same', 'different', or '' when there is not enough to tell (never warn on a guess).
+  function compareNetworks(mine, theirs, local, remote) {
+    if (local && remote) {
+      if (local.candidateType === 'relay' || remote.candidateType === 'relay') return 'different';
+      var address = remote.address || remote.ip || '';
+      if (address && isLocalAddress(address)) return 'same';
+      // browsers hide the LAN address of a "host" candidate
+      if (!address && local.candidateType === 'host' && remote.candidateType === 'host') return 'same';
+    }
+    var a = Object.keys(mine), b = Object.keys(theirs);
+    if (a.some(function(n) { return theirs[n]; })) return 'same';
+    // only compare like with like: IPv4 against IPv4, IPv6 against IPv6
+    var comparable = a.some(function(x) {
+      return b.some(function(y) { return (x.indexOf(':') === -1) === (y.indexOf(':') === -1); });
+    });
+    return comparable ? 'different' : '';
+  }
+
+  async function checkNetwork(peer) {
+    var pc = peer.pc;
+    if (!pc || !isOpen(peer)) return;
+    var local, remote;
+    try {
+      var stats = await pc.getStats();
+      var pair;
+      stats.forEach(function(r) {
+        if (r.type === 'transport' && r.selectedCandidatePairId) pair = stats.get(r.selectedCandidatePairId);
+      });
+      if (!pair) stats.forEach(function(r) {   // Firefox marks the pair itself
+        if (r.type === 'candidate-pair' && (r.selected || (r.nominated && r.state === 'succeeded'))) pair = r;
+      });
+      if (pair) {
+        local = stats.get(pair.localCandidateId);
+        remote = stats.get(pair.remoteCandidateId);
+      }
+    } catch (e) { console.warn(e); }
+    if (peer.pc !== pc) return;
+    var result = compareNetworks(peer.myNetworks, peer.theirNetworks, local, remote);
+    if (result === 'different' && peer.network !== 'different') {
+      showToast(peer.name + ' is not on the same network', 'error');
+    }
+    peer.network = result;
+    renderPeers();
+  }
+
+  function renderNetworkWarning() {
+    var box = $('#networkWarning');
+    var far = Object.keys(peers).map(function(id) { return peers[id]; })
+      .filter(function(p) { return p.network === 'different'; });
+    if (!far.length) { box.style.display = 'none'; return; }
+    var names = far.map(function(p) { return p.name; }).join(', ');
+    box.textContent = far.every(isOpen)
+      ? '⚠️ Not on the same network: ' + names + '. Files go over the internet, which is slower and may use mobile data. Join the same Wi-Fi for full speed.'
+      : '⚠️ Cannot connect to ' + names + ' yet. You seem to be on different networks. Join the same Wi-Fi.';
+    box.style.display = 'block';
   }
 
   // ---------- Peer connections (every device connects to every other) ----------
@@ -512,8 +593,13 @@
     var pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     peer.pc = pc;
     peer.sid = sid;
+    peer.myNetworks = {};
+    peer.theirNetworks = {};
     pc.onicecandidate = function(e) {
-      if (e.candidate && peer.pc === pc) signal(peer, { type: 'candidate', sid: sid, candidate: e.candidate.toJSON() });
+      if (!e.candidate || peer.pc !== pc) return;
+      var network = publicNetwork(e.candidate.candidate);
+      if (network) peer.myNetworks[network] = true;
+      signal(peer, { type: 'candidate', sid: sid, candidate: e.candidate.toJSON() });
     };
     pc.onconnectionstatechange = function() {
       if (peer.pc !== pc) return;
@@ -546,6 +632,9 @@
   function recover(peer) {
     if (!session || peers[peer.id] !== peer) return;
     var sid = peer.sid;
+    if (peer.pc && !isOpen(peer) && compareNetworks(peer.myNetworks, peer.theirNetworks) === 'different') {
+      peer.network = 'different';
+    }
     peer.attempts++;
     closeConnection(peer);
     updateStatus();
@@ -590,6 +679,8 @@
     var mine = peer.early.filter(function(m) { return m.sid === peer.sid; });
     peer.early = peer.early.filter(function(m) { return m.sid !== peer.sid; }).slice(-50);
     for (var i = 0; i < mine.length; i++) {
+      var network = publicNetwork(mine[i].candidate && mine[i].candidate.candidate);
+      if (network) peer.theirNetworks[network] = true;
       try { await pc.addIceCandidate(mine[i].candidate); } catch (e) { console.warn('candidate', e); }
     }
   }
@@ -608,6 +699,8 @@
       peer.attempts = 0;
       peer.lastHeard = Date.now();
       showToast('Connected: ' + peer.name, 'success');
+      checkNetwork(peer);
+      setTimeout(function() { checkNetwork(peer); }, 4000);   // late addresses
       updateStatus();
       pump(peer);
     };
@@ -648,6 +741,8 @@
         rx.ready = prepare(rx);
       }
       peer.expected = msg.id;
+      peer.more = Number(msg.more) || 0;
+      peer.moreBytes = Number(msg.moreBytes) || 0;
       peer.receiving = null;
       var dc = peer.dc;
       rx.ready.then(function() {
@@ -655,6 +750,7 @@
         if (rx.done) { sendControl(peer, { type: 'file-done', id: msg.id }); return; }
         peer.receiving = msg.id;
         setItem(rx.item, 'Receiving...', 'receiving');
+        updateProgress(rx.item, rx.received, rx.size);
         // tell the sender where to resume from
         sendControl(peer, { type: 'file-accept', id: msg.id, offset: rx.received });
       }).catch(function(err) { refuse(peer, msg.id, err); });
@@ -663,6 +759,7 @@
     } else if (msg.type === 'file-ack') {
       if (msg.id === peer.sendingId) {
         peer.acked = Math.max(peer.acked, msg.written);
+        if (peer.current) updateProgress(peer.current.item, peer.acked, peer.current.file.size);
         if (peer.ackWake) peer.ackWake();
       }
     } else if (msg.type === 'file-error') {
@@ -722,12 +819,9 @@
     var length = chunk.byteLength;
     rx.received += length;
     if (rx.onDisk) {
-      var position = rx.received;
-      askWorker({ op: 'write', id: rx.id, data: chunk }, [chunk]).then(function() {
-        if (incoming[tid] === rx) acknowledge(rx, position);
-      }).catch(function(err) {
-        if (incoming[tid] === rx) refuse(peers[rx.from] || peer, tid, err);
-      });
+      rx.chunks.push(chunk);
+      rx.chunkBytes += length;
+      if (rx.chunkBytes >= WRITE_SIZE || rx.received >= rx.size) writeToDisk(rx, tid, peer);
     } else {
       rx.chunks.push(chunk);
       rx.chunkBytes += length;
@@ -739,6 +833,20 @@
       updateProgress(rx.item, rx.received, rx.size);
       rx.lastPaint = now;
     }
+  }
+
+  function writeToDisk(rx, tid, peer) {
+    var data = new Uint8Array(rx.chunkBytes);
+    var at = 0;
+    rx.chunks.forEach(function(c) { data.set(new Uint8Array(c), at); at += c.byteLength; });
+    rx.chunks = [];
+    rx.chunkBytes = 0;
+    var position = rx.received;
+    askWorker({ op: 'write', id: rx.id, data: data.buffer }, [data.buffer]).then(function() {
+      if (incoming[tid] === rx) acknowledge(rx, position);
+    }).catch(function(err) {
+      if (incoming[tid] === rx) refuse(peers[rx.from] || peer, tid, err);
+    });
   }
 
   function coalesce(rx) {
@@ -905,7 +1013,9 @@
     peer.sendingId = job.id;
     check();
     var reply = waitFor(peer, 'file-accept', job.id);
-    dc.send(JSON.stringify({ type: 'file-start', id: job.id, name: file.name, size: file.size, mime: file.type }));
+    var waiting = peer.queue.slice(1);
+    dc.send(JSON.stringify({ type: 'file-start', id: job.id, name: file.name, size: file.size, mime: file.type,
+      more: waiting.length, moreBytes: waiting.reduce(function(sum, j) { return sum + j.file.size; }, 0) }));
     var first = await reply;
     check();
     if (first.type === 'file-done') {   // receiver already has the whole file
@@ -917,8 +1027,9 @@
     var offset = first.offset || 0;
     peer.acked = offset;
     var chunkSize = Math.min(MAX_CHUNK, (peer.pc.sctp && peer.pc.sctp.maxMessageSize) || 16384);
-    var lastPaint = 0;
+    peer.current = job;
     setItem(job.item, 'Sending...', 'sending');
+    updateProgress(job.item, offset, file.size);
 
     while (offset < file.size) {
       // wait until the receiver has stored enough, so a slow disk never fills its memory
@@ -934,10 +1045,6 @@
         dc.send(buffer.slice(pos, pos + chunkSize));
       }
       offset += buffer.byteLength;
-      if (Date.now() - lastPaint > 250) {
-        updateProgress(job.item, offset, file.size);
-        lastPaint = Date.now();
-      }
     }
 
     var done = waitFor(peer, 'file-done', job.id);
@@ -965,11 +1072,18 @@
           '<span class="transfer-sent">0 B</span>' +
           '<span class="transfer-total">' + formatSize(size) + '</span>' +
         '</div>' +
+        '<div class="transfer-stats"></div>' +
       '</div>';
     // names come from other devices: textContent only
     item.querySelector('.transfer-name').textContent = name;
     item.querySelector('.transfer-peer').textContent = who;
+    item.stat = { size: size, current: 0, state: '', started: 0, ended: 0, samples: [] };
+    // a new batch starts when nothing from the last one is still running
+    var moreComing = Object.keys(peers).some(function(id) { return peers[id].more > 0; });
+    if (!moreComing && !batch.some(isUnfinished)) batch = [];
+    batch.push(item);
     $('#transferList').prepend(item);
+    renderStats();
     return item;
   }
 
@@ -977,12 +1091,93 @@
     var status = item.querySelector('.transfer-status');
     status.textContent = text;
     status.className = 'transfer-status' + (cls ? ' ' + cls : '');
+    var stat = item.stat;
+    var active = cls === 'sending' || cls === 'receiving';
+    if (active && !stat.started) stat.started = Date.now();
+    if (stat.state !== cls) stat.samples = [];   // speed is measured afresh after a pause
+    stat.state = cls;
+    if ((cls === 'done' || cls === 'error') && !stat.ended) stat.ended = Date.now();
+    renderStats();
   }
 
   function updateProgress(item, current, total) {
-    var pct = total ? Math.round((current / total) * 100) : 100;
+    var stat = item.stat;
+    var now = Date.now();
+    stat.current = current;
+    stat.samples.push([now, current]);
+    while (stat.samples.length > 2 && now - stat.samples[0][0] > 5000) stat.samples.shift();
+    var pct = total ? Math.floor((current / total) * 100) : 100;
     item.querySelector('.progress-fill').style.width = pct + '%';
-    item.querySelector('.transfer-sent').textContent = formatSize(current);
+    item.querySelector('.transfer-sent').textContent = formatSize(current) + ' (' + pct + '%)';
+  }
+
+  function isActive(item) { return item.stat.state === 'sending' || item.stat.state === 'receiving'; }
+
+  function isUnfinished(item) { return item.stat.state !== 'done' && item.stat.state !== 'error'; }
+
+  // bytes per second over the last few seconds; falls towards zero if the transfer stalls
+  function speedOf(item) {
+    var samples = item.stat.samples;
+    if (samples.length < 2) return 0;
+    var seconds = (Date.now() - samples[0][0]) / 1000;
+    return seconds > 0.2 ? (samples[samples.length - 1][1] - samples[0][1]) / seconds : 0;
+  }
+
+  function formatTime(seconds) {
+    seconds = Math.max(0, Math.round(seconds));
+    var h = Math.floor(seconds / 3600), m = Math.floor(seconds / 60) % 60, sec = seconds % 60;
+    return (h ? h + ':' + (m < 10 ? '0' : '') : '') + m + ':' + (sec < 10 ? '0' : '') + sec;
+  }
+
+  function renderStats() {
+    batch.forEach(function(item) {
+      var stat = item.stat;
+      var text = '';
+      if (isActive(item)) {
+        var speed = speedOf(item);
+        text = formatSize(stat.size - stat.current) + ' left' +
+          (speed > 0 ? ' • ' + formatSize(speed) + '/s • ' + formatTime((stat.size - stat.current) / speed) + ' remaining' : '') +
+          ' • ' + formatTime((Date.now() - stat.started) / 1000) + ' elapsed';
+      } else if (stat.state === 'done') {
+        var took = Math.max((stat.ended - (stat.started || stat.ended)) / 1000, 0);
+        text = 'Took ' + (took < 1 ? 'under 1s' : formatTime(took)) + (took >= 1 ? ' • ' + formatSize(stat.size / took) + '/s average' : '');
+      }
+      item.querySelector('.transfer-stats').textContent = text;
+    });
+    renderSummary();
+  }
+
+  function renderSummary() {
+    var box = $('#transferSummary');
+    if (!batch.length) { box.style.display = 'none'; return; }
+    var done = 0, failed = 0, left = 0, bytesLeft = 0, speed = 0, first = 0, last = 0, bytes = 0;
+    batch.forEach(function(item) {
+      var stat = item.stat;
+      if (stat.started && (!first || stat.started < first)) first = stat.started;
+      if (stat.ended > last) last = stat.ended;
+      if (stat.state === 'done') { done++; bytes += stat.size; }
+      else if (stat.state === 'error') failed++;
+      else { left++; bytesLeft += stat.size - stat.current; if (isActive(item)) speed += speedOf(item); }
+    });
+    // files the other devices have queued but not started yet
+    Object.keys(peers).forEach(function(id) {
+      var peer = peers[id];
+      left += peer.more || 0;
+      bytesLeft += peer.moreBytes || 0;
+    });
+    var total = done + failed + left;
+    var parts;
+    if (left) {
+      parts = [done + ' of ' + total + ' done', left + ' left', formatSize(bytesLeft) + ' to go'];
+      if (speed > 0) parts.push(formatSize(speed) + '/s', formatTime(bytesLeft / speed) + ' remaining');
+      if (first) parts.push(formatTime((Date.now() - first) / 1000) + ' elapsed');
+    } else {
+      parts = [done + ' of ' + total + ' done', formatSize(bytes)];
+      if (failed) parts.push(failed + ' failed');
+      if (first) parts.push('took ' + (last - first < 1000 ? 'under 1s' : formatTime((last - first) / 1000)));
+    }
+    box.textContent = parts.join(' • ');
+    box.style.display = 'block';
   }
 
   function pauseItems(peer) {
@@ -1002,6 +1197,7 @@
       chip.textContent = peers[id].name + (isOpen(peers[id]) ? '' : ' (connecting)');
       list.appendChild(chip);
     });
+    renderNetworkWarning();
     updateStatus(true);
   }
 
@@ -1199,6 +1395,7 @@
     initTheme();
     disk = openDisk();
     setupUploadZone();
+    setInterval(function() { if (batch.some(isUnfinished)) renderStats(); }, 1000);
     db.ref('.info/serverTimeOffset').on('value', function(snap) {
       serverOffset = snap.val() || 0;
       renderRooms();

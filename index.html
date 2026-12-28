@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>RootShare P2P - Direct File Transfer</title>
-  <link rel="stylesheet" href="style.css?v=3">
+  <link rel="stylesheet" href="style.css?v=5">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚡</text></svg>">
 </head>
 <body>
@@ -117,6 +117,7 @@
         <span class="status-text">Waiting for devices...</span>
       </div>
       <div class="peer-list" id="peerList"></div>
+      <div class="network-warning" id="networkWarning" role="alert" style="display:none"></div>
     </div>
 
     <div class="transfer-section" id="transferSection" style="display:none">
@@ -137,6 +138,7 @@
           </div>
         </div>
       </div>
+      <div class="transfer-summary" id="transferSummary" style="display:none"></div>
       <div class="transfer-list" id="transferList"></div>
     </div>
 
@@ -168,6 +170,6 @@
 
   <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-database-compat.js"></script>
-  <script src="app.js?v=3"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>

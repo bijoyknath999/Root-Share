@@ -12,6 +12,7 @@
 - 🚀 **Direct Transfer**: Files go peer-to-peer, no middleman
 - 📦 **Any File Size**: Received files stream straight to disk, so free storage is the limit, not memory
 - 👥 **Multi-Device**: Up to 8 phones and computers in one room; each file goes to all of them
+- ⏱️ **Live Progress**: Files and data left, speed, time remaining and time taken
 - 🔁 **Auto Reconnect**: Dropped connections are rebuilt and transfers resume where they stopped
 - 🔒 **Encrypted**: End-to-end encrypted via WebRTC
 - ☁️ **No Storage**: Files are never stored on any server
@@ -60,6 +61,9 @@ After editing `app.js`, `store-worker.js` or `style.css`, raise the `?v=` number
 
 ## 📶 Connection Notes
 
+- The app warns you when a device appears to be on a different network. It compares connection addresses, so a VPN can trigger it, and it stays silent when it cannot tell.
+- For the best speed, keep both devices close to a 5 GHz (or newer) Wi-Fi router and send to one device at a time.
+
 - Keep the page open and in the foreground on phones. Phone browsers suspend background tabs; the app reconnects when you return.
 - Devices on the same Wi-Fi or ordinary home networks connect directly. Some mobile carriers and office networks block direct connections and need a TURN server: add it to `ICE_SERVERS` in `app.js`.
 - Anyone who sees a room in **Active Rooms** can join it and receive files shared afterwards. Check the device list before sending.
@@ -92,6 +96,8 @@ PC and phone, from opening the app to sharing in both directions:
 | Active Rooms | QR Connect |
 |---|---|
 | ![A room created on the phone appears on the PC](screenshots/active-rooms.png) | ![QR code shown on the phone](screenshots/connect-qr.png) |
+
+![Live progress: files left, speed and time remaining](screenshots/progress.png)
 
 ![Files transferred between PC and phone](screenshots/pc-and-phone.png)
 
