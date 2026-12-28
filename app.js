@@ -1,11 +1,28 @@
 (function () {
   var $ = function(s) { return document.querySelector(s); };
-  var READ_SIZE = 2097152;
-  var SEND_SIZE = 262144;
-  var BUFFER_LIMIT = 4194304;
+
+  var READ_SIZE = 1048576;          // bytes read from disk at a time
+  var MAX_CHUNK = 65536;            // largest message that is safe between all browsers
+  var BUFFER_HIGH = 4194304;
+  var BUFFER_LOW = 1048576;
+  var COALESCE_SIZE = 16777216;     // in-memory fallback: chunks are folded into a Blob this often
+  var ACK_EVERY = 4194304;          // receiver reports how much it has stored
+  var SEND_WINDOW = 33554432;       // sender never runs further ahead than this
+  var LISTED_FOR = 180000;          // a room stays listed while its phone is in another app
+  var MAX_DEVICES = 8;
+  var CONNECT_TIMEOUT = 20000;
+  var PING_EVERY = 5000;
+  var SILENCE_LIMIT = 45000;
+  var GONE_AFTER = 120000;          // forget a device that left signaling and never reconnected
+  var ROOM_TTL = 24 * 60 * 60 * 1000;
+
+  // STUN is enough on the same Wi-Fi and on most home networks. Some mobile carriers and
+  // office networks block direct connections; add a TURN server here to cover those:
+  // { urls: 'turn:your.turn.host:3478', username: 'user', credential: 'pass' }
   var ICE_SERVERS = [
     { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' }
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' }
   ];
 
   var firebaseConfig = {
@@ -21,22 +38,108 @@
   firebase.initializeApp(firebaseConfig);
   var db = firebase.database();
 
-  var peerConnection = null;
-  var dataChannel = null;
-  var currentRoom = null;
-  var isInitiator = false;
-  var queuedFiles = [];
-  var isConnected = false;
-  var receivedBuffers = [];
-  var receivedSize = 0;
-  var totalReceiveSize = 0;
-  var lastReceiveProgressUpdate = 0;
+  var myId = randomString(12);
+  var myName = deviceName();
+  var session = null;       // the room this device is in
+  var peers = {};           // id -> peer
+  var pending = [];         // files chosen before any device connected
+  var incoming = {};        // transfer id -> partially received file (survives reconnects)
+  var objectUrls = [];
+  var serverOffset = 0;
+  var wakeLock = null;
+  var roomsSnapshot = null;
+  var disk = null;          // promise: can received files go straight to disk?
 
-  function generateRoomCode() {
+  function randomString(n) {
     var chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    var code = '';
-    for (var i = 0; i < 6; i++) code += chars[Math.floor(Math.random() * chars.length)];
-    return code;
+    var bytes = new Uint8Array(n);
+    crypto.getRandomValues(bytes);
+    var out = '';
+    for (var i = 0; i < n; i++) out += chars[bytes[i] % chars.length];
+    return out;
+  }
+
+  // ---------- Disk storage for received files ----------
+
+  var worker = null;
+  var workerCalls = {};
+  var workerRef = 0;
+
+  function askWorker(msg, transfer) {
+    return new Promise(function(resolve, reject) {
+      msg.ref = ++workerRef;
+      msg.dir = myId;
+      workerCalls[msg.ref] = { resolve: resolve, reject: reject };
+      worker.postMessage(msg, transfer || []);
+    });
+  }
+
+  async function rxFolder() {
+    var root = await navigator.storage.getDirectory();
+    return root.getDirectoryHandle('rx', { create: true });
+  }
+
+  // Resolves true when files can be streamed to disk (needs https or localhost).
+  async function openDisk() {
+    try {
+      if (!navigator.storage || !navigator.storage.getDirectory || !window.Worker) return false;
+      worker = new Worker('store-worker.js?v=3');
+      worker.onmessage = function(e) {
+        var call = workerCalls[e.data.ref];
+        if (!call) return;
+        delete workerCalls[e.data.ref];
+        if (e.data.ok) call.resolve(e.data);
+        else call.reject(new Error(e.data.error));
+      };
+      worker.onerror = function() {
+        Object.keys(workerCalls).forEach(function(k) { workerCalls[k].reject(new Error('worker')); });
+        workerCalls = {};
+      };
+      await askWorker({ op: 'open', id: 'probe' });
+      await askWorker({ op: 'remove', id: 'probe' });
+      removeOldFiles();
+      return true;
+    } catch (err) {
+      console.warn('Disk storage unavailable, keeping files in memory', err);
+      return false;
+    }
+  }
+
+  // Deletes files left behind by tabs that are closed. Open tabs hold a lock on their folder.
+  async function removeOldFiles() {
+    if (!navigator.locks) return;
+    navigator.locks.request('rootshare-' + myId, function() { return new Promise(function() {}); });
+    try {
+      var held = (await navigator.locks.query()).held.map(function(l) { return l.name; });
+      var dir = await rxFolder();
+      for await (var name of dir.keys()) {
+        if (name !== myId && held.indexOf('rootshare-' + name) === -1) {
+          await dir.removeEntry(name, { recursive: true }).catch(function() {});
+        }
+      }
+    } catch (err) { console.warn(err); }
+  }
+
+  function discard(rx) {
+    if (rx.onDisk) askWorker({ op: 'remove', id: rx.id }).catch(function() {});
+    rx.parts = [];
+    rx.chunks = [];
+  }
+
+  function serverNow() { return Date.now() + serverOffset; }
+
+  function isIOS() {
+    return /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  }
+
+  function deviceName() {
+    var ua = navigator.userAgent;
+    var os = /Android/.test(ua) ? 'Android' : isIOS() ? (/iPad|Macintosh/.test(ua) ? 'iPad' : 'iPhone') :
+      /Windows/.test(ua) ? 'Windows' : /Mac/.test(ua) ? 'Mac' : /CrOS/.test(ua) ? 'Chromebook' : /Linux/.test(ua) ? 'Linux' : 'Device';
+    var browser = /Edg/.test(ua) ? 'Edge' : /Firefox|FxiOS/.test(ua) ? 'Firefox' : /SamsungBrowser/.test(ua) ? 'Samsung' :
+      /Chrome|CriOS/.test(ua) ? 'Chrome' : /Safari/.test(ua) ? 'Safari' : 'Browser';
+    return os + ' · ' + browser;
   }
 
   function formatSize(bytes) {
@@ -128,7 +231,7 @@
     copyBtn.className = 'btn btn-primary';
     copyBtn.style.cssText = 'width:100%;';
     copyBtn.onclick = function() {
-      navigator.clipboard.writeText(url).then(function() { showToast('Link copied!', 'success'); });
+      copyText(url, 'Link copied!');
     };
 
     box.appendChild(closeBtn);
@@ -146,471 +249,857 @@
     document.body.appendChild(overlay);
   }
 
+
   function getShareUrl(code) {
     return location.origin + location.pathname + '#' + code;
   }
 
-  function checkUrlForRoom() {
-    var hash = location.hash.replace('#', '').toUpperCase().trim();
-    if (hash && hash.length === 6) {
-      setTimeout(function() { joinRoom(hash); }, 500);
+  // Accepts a bare code or a whole shared link.
+  function parseCode(value) {
+    var text = String(value || '').trim();
+    var hashAt = text.lastIndexOf('#');
+    if (hashAt !== -1) text = text.slice(hashAt + 1);
+    text = text.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    return text.length === 6 ? text : '';
+  }
+
+  // navigator.clipboard is missing on plain http (e.g. a LAN address), so fall back.
+  function copyText(text, done) {
+    function fallback() {
+      var area = document.createElement('textarea');
+      area.value = text;
+      area.setAttribute('readonly', '');
+      area.style.cssText = 'position:fixed;opacity:0;';
+      document.body.appendChild(area);
+      area.select();
+      area.setSelectionRange(0, text.length);
+      var ok = document.execCommand('copy');
+      document.body.removeChild(area);
+      showToast(ok ? done : 'Could not copy', ok ? 'success' : 'error');
+    }
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(function() { showToast(done, 'success'); }, fallback);
+    } else {
+      fallback();
     }
   }
 
-  function createPeerConnection() {
-    peerConnection = new RTCPeerConnection({
-      iceServers: ICE_SERVERS,
-      iceCandidatePoolSize: 10,
-      iceTransportPolicy: 'all',
-      bundlePolicy: 'max-bundle',
-      rtcpMuxPolicy: 'require'
+  // ---------- Room ----------
+
+  var creating = false;
+  async function createRoom() {
+    if (creating || session) return;
+    creating = true;
+    var code = randomString(6);
+    // Show the room immediately. Firebase sends the writes as soon as it is online,
+    // so a slow or sleeping mobile connection no longer leaves the button looking dead.
+    enterRoom(code);
+    db.ref('rooms/' + code).update({ createdAt: serverNow(), lastSeen: serverNow() }).catch(function(err) {
+      console.error(err);
+      showToast('Cannot reach the room server', 'error');
+    });
+    showToast('Room: ' + code, 'success');
+    creating = false;
+  }
+
+  var joining = false;
+  async function joinRoom(value) {
+    var code = parseCode(value);
+    if (!code) { showToast('Enter a 6-character code', 'error'); return; }
+    if (joining || (session && session.code === code)) return;
+    joining = true;
+    try {
+      var room = (await db.ref('rooms/' + code).once('value')).val();
+      var alive = room && (liveDevices(room) > 0 || (room.createdAt && serverNow() - room.createdAt < ROOM_TTL));
+      if (!alive) {
+        showToast('Room not found', 'error');
+      } else if (liveDevices(room) >= MAX_DEVICES) {
+        showToast('Room is full', 'error');
+      } else {
+        if (session) leaveRoom();
+        enterRoom(code);
+        showToast('Joined: ' + code, 'success');
+      }
+    } catch (err) {
+      console.error(err);
+      showToast('Error joining room', 'error');
+    }
+    joining = false;
+  }
+
+  function enterRoom(code) {
+    var ref = db.ref('rooms/' + code);
+    var s = session = {
+      code: code,
+      ref: ref,
+      me: ref.child('peers/' + myId),
+      inbox: ref.child('signals/' + myId),
+      joinedAt: serverNow(),
+      present: {},
+      gone: {}            // devices that said goodbye; their presence may linger briefly
+    };
+
+    // Runs on first join and again every time the Firebase connection comes back.
+    s.onConnected = db.ref('.info/connected').on('value', function(snap) {
+      if (snap.val() === true) announce(s);
     });
 
-    peerConnection.onicecandidate = function(e) {
-      if (e.candidate && currentRoom) {
-        var ref = db.ref('rooms/' + currentRoom + '/' + (isInitiator ? 'offerCandidates' : 'answerCandidates'));
-        ref.push(e.candidate.toJSON());
-      }
-    };
+    s.onPeers = ref.child('peers').on('value', function(snap) {
+      if (session !== s) return;
+      s.present = snap.val() || {};
+      Object.keys(s.present).forEach(function(id) {
+        var info = s.present[id];
+        if (id === myId || !info.joinedAt) return;
+        var peer = getPeer(id, info);
+        if (peer && peer.offerer && !peer.pc) connect(peer);
+      });
+      renderPeers();
+    });
 
-    peerConnection.onconnectionstatechange = function() {
-      var state = peerConnection.connectionState;
-      if (state === 'connected') {
-        isConnected = true;
-        setStatus('Connected', 'connected');
-        sendQueuedFiles();
-      } else if (state === 'disconnected' || state === 'failed') {
-        isConnected = false;
-        setStatus('Disconnected', 'error');
-        showToast('Peer disconnected', 'error');
-      }
-    };
+    s.onSignal = s.inbox.on('child_added', function(snap) {
+      var msg = snap.val();
+      snap.ref.remove().catch(function() {});
+      if (session !== s || !msg || !msg.from) return;
+      var peer = getPeer(msg.from, msg);
+      if (!peer) return;
+      // handle one signal at a time, in arrival order
+      peer.chain = peer.chain.then(function() { return handleSignal(peer, msg); })
+        .catch(function(err) { console.warn('signal', err); });
+    });
 
-    if (isInitiator) {
-      dataChannel = peerConnection.createDataChannel('fileTransfer');
-      dataChannel.bufferedAmountLowThreshold = BUFFER_LIMIT;
-      setupDataChannel(dataChannel);
-    } else {
-      peerConnection.ondatachannel = function(e) {
-        dataChannel = e.channel;
-        dataChannel.bufferedAmountLowThreshold = BUFFER_LIMIT;
-        setupDataChannel(dataChannel);
-      };
-    }
-
-    return peerConnection;
+    s.timer = setInterval(tick, PING_EVERY);
+    showRoomInfo(code);
+    requestWakeLock();
+    updateStatus();
   }
 
-  function setupDataChannel(channel) {
+  function announce(s) {
+    if (session !== s) return;
+    s.ref.child('lastSeen').set(serverNow()).catch(function() {});
+    s.me.onDisconnect().remove();
+    s.me.set({ name: myName, joinedAt: s.joinedAt, seen: serverNow() }).catch(function(err) {
+      console.error(err);
+      showToast('Cannot reach the room server', 'error');
+    });
+  }
+
+  function leaveRoom() {
+    var s = session;
+    if (!s) return;
+    Object.keys(peers).forEach(function(id) { sendControl(peers[id], { type: 'bye' }); signal(peers[id], { type: 'bye' }); });
+    session = null;
+    db.ref('.info/connected').off('value', s.onConnected);
+    s.ref.child('peers').off('value', s.onPeers);
+    s.inbox.off('child_added', s.onSignal);
+    clearInterval(s.timer);
+    Object.keys(peers).forEach(function(id) { dropPeer(peers[id]); });
+    s.me.onDisconnect().cancel();
+    // the last device out removes the room
+    Promise.all([s.me.remove(), s.inbox.remove()])
+      .then(function() { return s.ref.child('peers').once('value'); })
+      .then(function(snap) { if (!snap.exists()) return s.ref.remove(); })
+      .catch(function() {});
+    releaseWakeLock();
+  }
+
+  function exitToHome() {
+    var received = Object.keys(incoming).map(function(tid) { return incoming[tid]; });
+    if (received.some(function(rx) { return rx.done; }) &&
+        !confirm('Leave the room? Make sure received files have finished saving first.')) return;
+    leaveRoom();
+    received.forEach(discard);
+    pending = [];
+    incoming = {};
+    objectUrls.forEach(function(u) { URL.revokeObjectURL(u); });
+    objectUrls = [];
+    $('#transferList').textContent = '';
+    $('#roomInfo').style.display = 'none';
+    $('#transferSection').style.display = 'none';
+    $('.connection-section').style.display = 'block';
+    history.replaceState(null, '', location.pathname + location.search);
+    updateQueueDisplay();
+    renderRooms();
+  }
+
+  function tick() {
+    var s = session;
+    if (!s) return;
+    s.me.child('seen').set(serverNow()).catch(function() {});
+    s.ref.child('lastSeen').set(serverNow()).catch(function() {});
+    Object.keys(peers).forEach(function(id) {
+      var peer = peers[id];
+      var open = isOpen(peer);
+      if (open) {
+        sendControl(peer, { type: 'ping' });
+        if (Date.now() - peer.lastHeard > SILENCE_LIMIT) { recover(peer); return; }
+      }
+      if (open || s.present[id]) peer.missingSince = 0;
+      else if (!peer.missingSince) peer.missingSince = Date.now();
+      else if (Date.now() - peer.missingSince > GONE_AFTER) dropPeer(peer);
+    });
+  }
+
+  // ---------- Peer connections (every device connects to every other) ----------
+
+  function getPeer(id, info) {
+    var peer = peers[id];
+    if (!peer) {
+      if (info.type === 'bye' || session.gone[id]) return null;
+      if (Object.keys(peers).length >= MAX_DEVICES - 1) return null;
+      var joined = info.joinedAt || 0;
+      peer = peers[id] = {
+        id: id,
+        name: String(info.name || 'Device'),
+        joinedAt: joined,
+        // the newer device makes the offer, so both sides never offer at once
+        offerer: session.joinedAt > joined || (session.joinedAt === joined && myId > id),
+        pc: null, dc: null, sid: null, chain: Promise.resolve(), early: [],
+        queue: [], sending: false, receiving: null, attempts: 0, lastHeard: 0, missingSince: 0
+      };
+      // files picked while waiting go to the first device that shows up
+      if (pending.length) {
+        var files = pending; pending = [];
+        files.forEach(function(f) { queueFor(peer, f); });
+        updateQueueDisplay();
+      }
+      renderPeers();
+    }
+    return peer;
+  }
+
+  function signal(peer, data) {
+    if (!session) return;
+    data.from = myId;
+    data.name = myName;
+    data.joinedAt = session.joinedAt;
+    session.ref.child('signals/' + peer.id).push(data).catch(function(err) { console.warn(err); });
+  }
+
+  function closeConnection(peer) {
+    clearTimeout(peer.timer);
+    clearTimeout(peer.lostTimer);
+    var pc = peer.pc, dc = peer.dc;
+    peer.pc = peer.dc = peer.sid = null;
+    peer.receiving = null;
+    if (dc) { dc.onopen = dc.onclose = dc.onmessage = null; try { dc.close(); } catch (e) {} }
+    if (pc) { pc.onicecandidate = pc.onconnectionstatechange = pc.ondatachannel = null; try { pc.close(); } catch (e) {} }
+    failWaiters(peer);
+  }
+
+  function peerLeft(peer) {
+    if (session) session.gone[peer.id] = true;
+    showToast(peer.name + ' left', 'info');
+    dropPeer(peer);
+  }
+
+  function dropPeer(peer) {
+    closeConnection(peer);
+    peer.queue.forEach(function(job) { setItem(job.item, 'Device left', 'error'); });
+    peer.queue = [];
+    Object.keys(incoming).forEach(function(tid) {
+      if (incoming[tid].from === peer.id && !incoming[tid].done) {
+        setItem(incoming[tid].item, 'Device left', 'error');
+        if (!incoming[tid].done) discard(incoming[tid]);
+        delete incoming[tid];
+      }
+    });
+    delete peers[peer.id];
+    renderPeers();
+  }
+
+  function newConnection(peer, sid) {
+    closeConnection(peer);
+    var pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    peer.pc = pc;
+    peer.sid = sid;
+    pc.onicecandidate = function(e) {
+      if (e.candidate && peer.pc === pc) signal(peer, { type: 'candidate', sid: sid, candidate: e.candidate.toJSON() });
+    };
+    pc.onconnectionstatechange = function() {
+      if (peer.pc !== pc) return;
+      clearTimeout(peer.lostTimer);
+      if (pc.connectionState === 'failed') recover(peer);
+      // "disconnected" often heals by itself (Wi-Fi blip), so give it a moment
+      else if (pc.connectionState === 'disconnected') peer.lostTimer = setTimeout(function() { recover(peer); }, 8000);
+      updateStatus();
+    };
+    // retry if this attempt never produces an open channel
+    peer.timer = setTimeout(function() {
+      if (peer.pc === pc && !isOpen(peer)) recover(peer);
+    }, CONNECT_TIMEOUT + Math.min(peer.attempts, 4) * 5000);
+    return pc;
+  }
+
+  async function connect(peer) {
+    var sid = randomString(8);
+    var pc = newConnection(peer, sid);
+    try {
+      setupDataChannel(peer, pc.createDataChannel('fileTransfer'));
+      await pc.setLocalDescription(await pc.createOffer());
+      if (peer.pc === pc) signal(peer, { type: 'offer', sid: sid, sdp: pc.localDescription.sdp });
+    } catch (err) {
+      console.warn('offer', err);
+    }
+    updateStatus();
+  }
+
+  function recover(peer) {
+    if (!session || peers[peer.id] !== peer) return;
+    var sid = peer.sid;
+    peer.attempts++;
+    closeConnection(peer);
+    updateStatus();
+    pauseItems(peer);
+    if (peer.offerer) {
+      peer.timer = setTimeout(function() {
+        if (peers[peer.id] === peer && !peer.pc) connect(peer);
+      }, Math.min(500 * peer.attempts, 10000));
+    } else {
+      signal(peer, { type: 'reconnect', sid: sid });
+    }
+  }
+
+  async function handleSignal(peer, msg) {
+    if (peers[peer.id] !== peer) return;
+    if (msg.type === 'bye') {
+      peerLeft(peer);
+    } else if (msg.type === 'reconnect') {
+      if (peer.offerer && (!peer.sid || msg.sid === peer.sid)) await connect(peer);
+    } else if (msg.type === 'offer') {
+      var pc = newConnection(peer, msg.sid);
+      pc.ondatachannel = function(e) { setupDataChannel(peer, e.channel); };
+      await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
+      await pc.setLocalDescription(await pc.createAnswer());
+      if (peer.pc !== pc) return;
+      signal(peer, { type: 'answer', sid: msg.sid, sdp: pc.localDescription.sdp });
+      await flushCandidates(peer);
+    } else if (msg.type === 'answer') {
+      if (peer.pc && msg.sid === peer.sid && peer.pc.signalingState === 'have-local-offer') {
+        await peer.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+        await flushCandidates(peer);
+      }
+    } else if (msg.type === 'candidate') {
+      peer.early.push(msg);
+      await flushCandidates(peer);
+    }
+  }
+
+  async function flushCandidates(peer) {
+    var pc = peer.pc;
+    if (!pc || !pc.remoteDescription) return;
+    var mine = peer.early.filter(function(m) { return m.sid === peer.sid; });
+    peer.early = peer.early.filter(function(m) { return m.sid !== peer.sid; }).slice(-50);
+    for (var i = 0; i < mine.length; i++) {
+      try { await pc.addIceCandidate(mine[i].candidate); } catch (e) { console.warn('candidate', e); }
+    }
+  }
+
+  function isOpen(peer) {
+    return !!(peer.dc && peer.dc.readyState === 'open');
+  }
+
+  function setupDataChannel(peer, channel) {
+    peer.dc = channel;
     channel.binaryType = 'arraybuffer';
+    channel.bufferedAmountLowThreshold = BUFFER_LOW;
 
     channel.onopen = function() {
-      isConnected = true;
-      setStatus('Connected', 'connected');
-      showToast('Connected!', 'success');
-      sendQueuedFiles();
+      clearTimeout(peer.timer);
+      peer.attempts = 0;
+      peer.lastHeard = Date.now();
+      showToast('Connected: ' + peer.name, 'success');
+      updateStatus();
+      pump(peer);
     };
-
     channel.onclose = function() {
-      isConnected = false;
-      setStatus('Channel closed', 'error');
+      if (peer.dc === channel) recover(peer);
     };
-
-    channel.onerror = function(e) {
-      console.error('DataChannel error:', e);
-    };
-
+    channel.onerror = function(e) { console.warn('DataChannel error:', e); };
     channel.onmessage = function(e) {
+      peer.lastHeard = Date.now();
       if (typeof e.data === 'string') {
-        try { handleSignalingMessage(JSON.parse(e.data)); } catch(err) {}
+        var msg;
+        try { msg = JSON.parse(e.data); } catch (err) { return; }
+        handleControl(peer, msg);
       } else {
-        handleFileChunk(e.data);
+        handleFileChunk(peer, e.data);
       }
     };
   }
 
-  function handleSignalingMessage(msg) {
+  function sendControl(peer, msg) {
+    if (!isOpen(peer)) return false;
+    try { peer.dc.send(JSON.stringify(msg)); return true; } catch (e) { return false; }
+  }
+
+  // ---------- Receiving ----------
+
+  function handleControl(peer, msg) {
     if (msg.type === 'file-start') {
-      receivedBuffers = [];
-      receivedSize = 0;
-      totalReceiveSize = msg.size || 0;
-      lastReceiveProgressUpdate = 0;
-      addTransferItem(msg.name, msg.size, 'receiving');
+      var rx = incoming[msg.id];
+      if (!rx) {
+        rx = incoming[msg.id] = {
+          id: String(msg.id).replace(/[^A-Z0-9]/g, ''),
+          from: peer.id, name: String(msg.name || 'file'), size: Number(msg.size) || 0,
+          mime: String(msg.mime || ''), parts: [], chunks: [], chunkBytes: 0, received: 0,
+          acked: 0, lastPaint: 0, done: false, finishing: false, onDisk: false
+        };
+        rx.item = addTransferItem(rx.name, rx.size, 'receiving', 'from ' + peer.name);
+        rx.ready = prepare(rx);
+      }
+      peer.expected = msg.id;
+      peer.receiving = null;
+      var dc = peer.dc;
+      rx.ready.then(function() {
+        if (incoming[msg.id] !== rx || peer.dc !== dc || peer.expected !== msg.id) return;
+        if (rx.done) { sendControl(peer, { type: 'file-done', id: msg.id }); return; }
+        peer.receiving = msg.id;
+        setItem(rx.item, 'Receiving...', 'receiving');
+        // tell the sender where to resume from
+        sendControl(peer, { type: 'file-accept', id: msg.id, offset: rx.received });
+      }).catch(function(err) { refuse(peer, msg.id, err); });
     } else if (msg.type === 'file-end') {
-      completeReceive(msg.name, msg.size, msg.mime);
+      completeReceive(peer, msg.id);
+    } else if (msg.type === 'file-ack') {
+      if (msg.id === peer.sendingId) {
+        peer.acked = Math.max(peer.acked, msg.written);
+        if (peer.ackWake) peer.ackWake();
+      }
+    } else if (msg.type === 'file-error') {
+      if (msg.id === peer.sendingId) {
+        peer.refused = String(msg.reason || 'Refused');
+        if (peer.waiter) { peer.waiter.reject(new Error('refused')); peer.waiter = null; }
+        if (peer.ackWake) peer.ackWake();
+      }
+    } else if (msg.type === 'file-accept' || msg.type === 'file-done') {
+      var waiter = peer.waiter;
+      // file-done also answers a file-start when the receiver already has the file
+      if (waiter && waiter.id === msg.id && (waiter.type === msg.type || msg.type === 'file-done')) {
+        peer.waiter = null;
+        waiter.resolve(msg);
+      }
+    } else if (msg.type === 'bye') {
+      peerLeft(peer);
     }
   }
 
-  function handleFileChunk(chunk) {
-    receivedBuffers.push(chunk);
-    receivedSize += chunk.byteLength;
+  // Checks for room on the device and opens the destination file.
+  async function prepare(rx) {
+    if (!(await disk)) return;
+    var estimate = navigator.storage.estimate ? await navigator.storage.estimate() : null;
+    if (estimate && estimate.quota && rx.size > estimate.quota - (estimate.usage || 0)) {
+      throw new Error('QuotaExceededError');
+    }
+    rx.onDisk = true;
+    await askWorker({ op: 'open', id: rx.id });
+  }
+
+  function refuse(peer, tid, err) {
+    var rx = incoming[tid];
+    if (!rx) return;
+    console.warn('receive', err);
+    var full = /Quota|storage|space/i.test(String(err && err.message));
+    var reason = full ? 'Not enough storage' : 'Could not save';
+    setItem(rx.item, reason, 'error');
+    showToast(reason + ': ' + rx.name, 'error');
+    discard(rx);
+    delete incoming[tid];
+    if (peer.receiving === tid) peer.receiving = null;
+    sendControl(peer, { type: 'file-error', id: tid, reason: reason + ' on receiver' });
+  }
+
+  function acknowledge(rx, stored) {
+    if (stored - rx.acked < ACK_EVERY) return;
+    rx.acked = stored;
+    if (peers[rx.from]) sendControl(peers[rx.from], { type: 'file-ack', id: rx.key, written: stored });
+  }
+
+  function handleFileChunk(peer, chunk) {
+    var tid = peer.receiving;
+    var rx = incoming[tid];
+    if (!rx) return;
+    rx.key = tid;
+    var length = chunk.byteLength;
+    rx.received += length;
+    if (rx.onDisk) {
+      var position = rx.received;
+      askWorker({ op: 'write', id: rx.id, data: chunk }, [chunk]).then(function() {
+        if (incoming[tid] === rx) acknowledge(rx, position);
+      }).catch(function(err) {
+        if (incoming[tid] === rx) refuse(peers[rx.from] || peer, tid, err);
+      });
+    } else {
+      rx.chunks.push(chunk);
+      rx.chunkBytes += length;
+      if (rx.chunkBytes >= COALESCE_SIZE) coalesce(rx);
+      acknowledge(rx, rx.received);
+    }
     var now = Date.now();
-    if (now - lastReceiveProgressUpdate > 250 || receivedSize >= totalReceiveSize) {
-      updateProgress(receivedSize, totalReceiveSize, 'receiving');
-      lastReceiveProgressUpdate = now;
+    if (now - rx.lastPaint > 250 || rx.received >= rx.size) {
+      updateProgress(rx.item, rx.received, rx.size);
+      rx.lastPaint = now;
     }
   }
 
-  function completeReceive(name, size, mime) {
-    var blob = new Blob(receivedBuffers, { type: mime || 'application/octet-stream' });
-    receivedBuffers = [];
-    receivedSize = 0;
+  function coalesce(rx) {
+    if (!rx.chunks.length) return;
+    rx.parts.push(new Blob(rx.chunks));
+    rx.chunks = [];
+    rx.chunkBytes = 0;
+  }
+
+  async function completeReceive(peer, tid) {
+    var rx = incoming[tid];
+    if (!rx || rx.done || rx.finishing) return;
+    peer.receiving = null;
+    if (rx.received !== rx.size) {
+      setItem(rx.item, 'Incomplete', 'error');
+      discard(rx);
+      delete incoming[tid];
+      recover(peer);
+      return;
+    }
+    rx.finishing = true;
+    var type = rx.mime || 'application/octet-stream';
+    var blob;
+    try {
+      if (rx.onDisk) {
+        await askWorker({ op: 'close', id: rx.id });
+        var folder = await (await rxFolder()).getDirectoryHandle(myId);
+        var stored = await (await folder.getFileHandle(rx.id)).getFile();
+        if (stored.size !== rx.size) throw new Error('size mismatch');
+        blob = stored.slice(0, stored.size, type);   // still backed by disk
+      } else {
+        coalesce(rx);
+        blob = new Blob(rx.parts, { type: type });
+        rx.parts = [];
+      }
+    } catch (err) {
+      refuse(peers[rx.from] || peer, tid, err);
+      return;
+    }
+    if (incoming[tid] !== rx) return;
+    rx.done = true;
+    if (peers[rx.from]) sendControl(peers[rx.from], { type: 'file-done', id: tid });
 
     var url = URL.createObjectURL(blob);
+    objectUrls.push(url);
+    var actions = document.createElement('div');
+    actions.className = 'transfer-actions';
     var a = document.createElement('a');
+    a.className = 'btn btn-primary';
     a.href = url;
-    a.download = name;
-    a.style.display = 'none';
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(function() {
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    }, 100);
+    a.download = rx.name;
+    a.textContent = 'Save';
+    actions.appendChild(a);
+    rx.item.appendChild(actions);
+    // iOS only saves reliably from a real tap, so it gets the button alone
+    if (!isIOS()) a.click();
 
-    markTransferDone(name);
-    showToast('Received: ' + name, 'success');
+    updateProgress(rx.item, rx.size, rx.size);
+    setItem(rx.item, '✓ Done', 'done');
+    showToast('Received: ' + rx.name, 'success');
   }
+
+  // ---------- Sending ----------
 
   function addFilesToQueue(files) {
     if (!files || files.length === 0) return;
+    var targets = Object.keys(peers);
     for (var i = 0; i < files.length; i++) {
-      queuedFiles.push(files[i]);
+      var file = files[i];
+      if (!targets.length) pending.push(file);
+      else targets.forEach(function(id) { queueFor(peers[id], file); });
     }
     updateQueueDisplay();
-    showToast(files.length + ' file(s) queued', 'info');
-    if (isConnected) sendQueuedFiles();
+    showToast(files.length + ' file(s) ' + (targets.length ? 'sending to ' + targets.length + ' device(s)' : 'queued'), 'info');
+    targets.forEach(function(id) { pump(peers[id]); });
   }
 
-  async function sendQueuedFiles() {
-    if (!isConnected || queuedFiles.length === 0) return;
-    var toSend = queuedFiles.slice();
-    queuedFiles = [];
-    updateQueueDisplay();
-    for (var i = 0; i < toSend.length; i++) {
-      await sendFile(toSend[i]);
-    }
+  function queueFor(peer, file) {
+    var job = { id: randomString(10), file: file };
+    job.item = addTransferItem(file.name, file.size, 'sending', 'to ' + peer.name);
+    setItem(job.item, 'Waiting...', '');
+    peer.queue.push(job);
   }
 
   function updateQueueDisplay() {
     var zone = $('#uploadZone');
     if (!zone) return;
-    var count = queuedFiles.length;
+    var count = pending.length;
     var h2 = zone.querySelector('h2');
     var p = zone.querySelector('p');
     if (count > 0) {
       var totalSize = 0;
-      for (var i = 0; i < queuedFiles.length; i++) totalSize += queuedFiles[i].size;
+      for (var i = 0; i < count; i++) totalSize += pending[i].size;
       h2.textContent = count + ' file' + (count > 1 ? 's' : '') + ' ready';
-      p.textContent = formatSize(totalSize) + (isConnected ? ' • Sending...' : ' • Waiting for peer...');
+      p.textContent = formatSize(totalSize) + ' • Waiting for another device...';
     } else {
       h2.textContent = 'Drop files here';
-      p.textContent = 'or click to browse • Any file size';
+      p.textContent = 'or click to browse • Sent to every connected device';
     }
   }
 
-  function sendFile(file) {
-    return new Promise(function(resolve) {
-      if (!dataChannel || dataChannel.readyState !== 'open') {
-        queuedFiles.push(file);
-        updateQueueDisplay();
-        resolve();
-        return;
-      }
-
-      dataChannel.send(JSON.stringify({
-        type: 'file-start',
-        name: file.name,
-        size: file.size,
-        mime: file.type
-      }));
-
-      addTransferItem(file.name, file.size, 'sending');
-
-      var fileOffset = 0;
-      var lastProgressUpdate = 0;
-
-      function readNextSlice() {
-        if (fileOffset >= file.size) {
-          dataChannel.send(JSON.stringify({
-            type: 'file-end',
-            name: file.name,
-            size: file.size,
-            mime: file.type
-          }));
-          markTransferDone(file.name);
-          showToast('Sent: ' + file.name, 'success');
-          resolve();
-          return;
-        }
-
-        var end = Math.min(fileOffset + READ_SIZE, file.size);
-        var slice = file.slice(fileOffset, end);
-        var reader = new FileReader();
-        reader.onload = function(e) {
-          sendBuffer(e.target.result, 0);
-        };
-        reader.onerror = function() {
-          showToast('Read error', 'error');
-          resolve();
-        };
-        reader.readAsArrayBuffer(slice);
-      }
-
-      function sendBuffer(buffer, pos) {
-        while (pos < buffer.byteLength) {
-          if (!dataChannel || dataChannel.readyState !== 'open') {
-            showToast('Connection lost — try again', 'error');
-            resolve();
-            return;
-          }
-
-          if (dataChannel.bufferedAmount > BUFFER_LIMIT) {
-            var remaining = buffer.slice(pos);
-            dataChannel.onbufferedamountlow = function() {
-              dataChannel.onbufferedamountlow = null;
-              if (dataChannel && dataChannel.readyState === 'open') {
-                sendBuffer(remaining, 0);
-              } else {
-                resolve();
-              }
-            };
-            return;
-          }
-
-          var chunk = buffer.slice(pos, pos + SEND_SIZE);
-          try {
-            dataChannel.send(chunk);
-          } catch (err) {
-            showToast('Send error — retrying', 'error');
-            setTimeout(function() { resolve(); }, 500);
-            return;
-          }
-          pos += SEND_SIZE;
-          fileOffset += chunk.byteLength;
-        }
-
-        var now = Date.now();
-        if (now - lastProgressUpdate > 250) {
-          updateProgress(fileOffset, file.size, 'sending');
-          lastProgressUpdate = now;
-        }
-
-        readNextSlice();
-      }
-
-      readNextSlice();
+  function waitFor(peer, type, id) {
+    return new Promise(function(resolve, reject) {
+      peer.waiter = { type: type, id: id, resolve: resolve, reject: reject };
     });
   }
 
-  function addTransferItem(name, size, direction) {
-    var list = $('#transferList');
+  function failWaiters(peer) {
+    if (peer.waiter) { peer.waiter.reject(new Error('closed')); peer.waiter = null; }
+    if (peer.drain) peer.drain();
+    if (peer.ackWake) peer.ackWake();
+  }
+
+  function waitForDrain(peer, dc) {
+    return new Promise(function(resolve) {
+      var timer;
+      function done() {
+        clearTimeout(timer);
+        dc.onbufferedamountlow = null;
+        peer.drain = null;
+        resolve();
+      }
+      peer.drain = done;
+      dc.onbufferedamountlow = done;
+      timer = setTimeout(done, 1000);
+    });
+  }
+
+  // Sends this peer's queue one file at a time. A dropped connection leaves the job at
+  // the head of the queue; it resumes from the receiver's offset after reconnecting.
+  async function pump(peer) {
+    if (peer.sending || !isOpen(peer)) return;
+    peer.sending = true;
+    var dc = peer.dc;
+    try {
+      while (peer.queue.length && peer.dc === dc && isOpen(peer)) {
+        await sendFile(peer, dc, peer.queue[0]);
+        peer.queue.shift();
+      }
+    } catch (err) {
+      console.warn('send', err);
+      var job = peer.queue[0];
+      if (job && err.message === 'refused') {
+        peer.queue.shift();
+        setItem(job.item, peer.refused, 'error');
+        showToast(peer.refused, 'error');
+      } else if (job && err.name && /NotReadable|NotFound|Security/.test(err.name)) {
+        peer.queue.shift();
+        setItem(job.item, 'Cannot read file', 'error');
+      }
+      if (peer.dc === dc && err.message !== 'refused') recover(peer);
+    }
+    peer.sending = false;
+    if (peer.queue.length && isOpen(peer)) pump(peer);
+  }
+
+  async function sendFile(peer, dc, job) {
+    var file = job.file;
+    function check() {
+      if (peer.dc !== dc || dc.readyState !== 'open') throw new Error('closed');
+      if (peer.refused) throw new Error('refused');
+    }
+    peer.refused = null;
+    peer.sendingId = job.id;
+    check();
+    var reply = waitFor(peer, 'file-accept', job.id);
+    dc.send(JSON.stringify({ type: 'file-start', id: job.id, name: file.name, size: file.size, mime: file.type }));
+    var first = await reply;
+    check();
+    if (first.type === 'file-done') {   // receiver already has the whole file
+      updateProgress(job.item, file.size, file.size);
+      setItem(job.item, '✓ Done', 'done');
+      return;
+    }
+
+    var offset = first.offset || 0;
+    peer.acked = offset;
+    var chunkSize = Math.min(MAX_CHUNK, (peer.pc.sctp && peer.pc.sctp.maxMessageSize) || 16384);
+    var lastPaint = 0;
+    setItem(job.item, 'Sending...', 'sending');
+
+    while (offset < file.size) {
+      // wait until the receiver has stored enough, so a slow disk never fills its memory
+      while (offset - peer.acked > SEND_WINDOW) {
+        await new Promise(function(resolve) { peer.ackWake = resolve; setTimeout(resolve, 1000); });
+        peer.ackWake = null;
+        check();
+      }
+      var buffer = await file.slice(offset, offset + READ_SIZE).arrayBuffer();
+      for (var pos = 0; pos < buffer.byteLength; pos += chunkSize) {
+        while (dc.bufferedAmount > BUFFER_HIGH) { check(); await waitForDrain(peer, dc); }
+        check();
+        dc.send(buffer.slice(pos, pos + chunkSize));
+      }
+      offset += buffer.byteLength;
+      if (Date.now() - lastPaint > 250) {
+        updateProgress(job.item, offset, file.size);
+        lastPaint = Date.now();
+      }
+    }
+
+    var done = waitFor(peer, 'file-done', job.id);
+    dc.send(JSON.stringify({ type: 'file-end', id: job.id }));
+    await done;
+    updateProgress(job.item, file.size, file.size);
+    setItem(job.item, '✓ Done', 'done');
+    showToast('Sent: ' + file.name, 'success');
+  }
+
+  // ---------- UI ----------
+
+  function addTransferItem(name, size, direction, who) {
     var item = document.createElement('div');
     item.className = 'transfer-item';
-    item.dataset.name = name;
-    item.dataset.direction = direction;
-    var statusClass = direction === 'sending' ? 'sending' : 'receiving';
-    var statusText = direction === 'sending' ? 'Sending...' : 'Receiving...';
-    var fillClass = direction === 'receiving' ? ' receiving' : '';
     item.innerHTML =
       '<div class="transfer-header">' +
-        '<span class="transfer-name">' + name + '</span>' +
-        '<span class="transfer-status ' + statusClass + '">' + statusText + '</span>' +
+        '<span class="transfer-name"></span>' +
+        '<span class="transfer-status"></span>' +
       '</div>' +
+      '<div class="transfer-peer"></div>' +
       '<div class="transfer-progress">' +
-        '<div class="progress-bar"><div class="progress-fill' + fillClass + '" style="width:0%"></div></div>' +
+        '<div class="progress-bar"><div class="progress-fill' + (direction === 'receiving' ? ' receiving' : '') + '" style="width:0%"></div></div>' +
         '<div class="transfer-details">' +
           '<span class="transfer-sent">0 B</span>' +
           '<span class="transfer-total">' + formatSize(size) + '</span>' +
         '</div>' +
       '</div>';
-    list.prepend(item);
+    // names come from other devices: textContent only
+    item.querySelector('.transfer-name').textContent = name;
+    item.querySelector('.transfer-peer').textContent = who;
+    $('#transferList').prepend(item);
+    return item;
   }
 
-  function updateProgress(current, total, direction) {
-    var items = document.querySelectorAll('.transfer-item');
-    for (var i = 0; i < items.length; i++) {
-      if (items[i].dataset.direction === direction) {
-        var pct = total ? Math.round((current / total) * 100) : 0;
-        items[i].querySelector('.progress-fill').style.width = pct + '%';
-        items[i].querySelector('.transfer-sent').textContent = formatSize(current);
-        break;
-      }
-    }
+  function setItem(item, text, cls) {
+    var status = item.querySelector('.transfer-status');
+    status.textContent = text;
+    status.className = 'transfer-status' + (cls ? ' ' + cls : '');
   }
 
-  function markTransferDone(name) {
-    var items = document.querySelectorAll('.transfer-item');
-    for (var i = 0; i < items.length; i++) {
-      if (items[i].dataset.name === name) {
-        var status = items[i].querySelector('.transfer-status');
-        status.textContent = '✓ Done';
-        status.className = 'transfer-status done';
-        items[i].querySelector('.progress-fill').style.width = '100%';
-        break;
-      }
-    }
+  function updateProgress(item, current, total) {
+    var pct = total ? Math.round((current / total) * 100) : 100;
+    item.querySelector('.progress-fill').style.width = pct + '%';
+    item.querySelector('.transfer-sent').textContent = formatSize(current);
   }
 
-  function createRoom() {
-    var code = generateRoomCode();
-    currentRoom = code;
-    isInitiator = true;
-    createPeerConnection();
-
-    peerConnection.createOffer().then(function(offer) {
-      return peerConnection.setLocalDescription(offer);
-    }).then(function() {
-      var roomRef = db.ref('rooms/' + code);
-      return roomRef.set({ 
-        offer: { type: peerConnection.localDescription.type, sdp: peerConnection.localDescription.sdp },
-        createdAt: Date.now(),
-        lastActive: Date.now()
-      });
-    }).then(function() {
-      var roomRef = db.ref('rooms/' + code);
-      roomRef.child('answer').on('value', function(snap) {
-        var answer = snap.val();
-        if (answer && peerConnection && !peerConnection.currentRemoteDescription) {
-          peerConnection.setRemoteDescription(new RTCSessionDescription(answer));
-        }
-      });
-      roomRef.child('answerCandidates').on('child_added', function(snap) {
-        var candidate = new RTCIceCandidate(snap.val());
-        if (peerConnection) peerConnection.addIceCandidate(candidate);
-      });
-      // Update lastActive periodically
-      var heartbeatInterval = setInterval(function() {
-        if (currentRoom === code) {
-          db.ref('rooms/' + code + '/lastActive').set(Date.now());
-        } else {
-          clearInterval(heartbeatInterval);
-        }
-      }, 10000);
-      showRoomInfo(code);
-      showToast('Room: ' + code, 'success');
-    }).catch(function(err) {
-      showToast('Error creating room', 'error');
+  function pauseItems(peer) {
+    if (peer.queue.length) setItem(peer.queue[0].item, 'Reconnecting...', '');
+    Object.keys(incoming).forEach(function(tid) {
+      var rx = incoming[tid];
+      if (rx.from === peer.id && !rx.done) setItem(rx.item, 'Reconnecting...', '');
     });
+  }
+
+  function renderPeers() {
+    var list = $('#peerList');
+    list.textContent = '';
+    Object.keys(peers).forEach(function(id) {
+      var chip = document.createElement('span');
+      chip.className = 'peer-chip' + (isOpen(peers[id]) ? ' connected' : '');
+      chip.textContent = peers[id].name + (isOpen(peers[id]) ? '' : ' (connecting)');
+      list.appendChild(chip);
+    });
+    updateStatus(true);
+  }
+
+  function updateStatus(fromRender) {
+    if (!fromRender) { renderPeers(); return; }
+    var ids = Object.keys(peers);
+    var open = ids.filter(function(id) { return isOpen(peers[id]); }).length;
+    if (open) setStatus(open + ' device' + (open > 1 ? 's' : '') + ' connected', 'connected');
+    else if (ids.length) setStatus('Connecting...', '');
+    else setStatus('Waiting for devices...', '');
+  }
+
+  function liveDevices(room) {
+    var list = (room && room.peers) || {};
+    return Object.keys(list).filter(function(id) {
+      return list[id].seen && serverNow() - list[id].seen < 90000;
+    }).length;
   }
 
   function listenForActiveRooms() {
-    var roomsRef = db.ref('rooms');
-    roomsRef.on('value', function(snap) {
-      var roomsData = snap.val();
-      var activeRoomsList = $('#activeRoomsList');
-      var radarDots = $('#radarDots');
-      activeRoomsList.innerHTML = '';
-      radarDots.innerHTML = '';
-      
-      if (!roomsData) {
-        activeRoomsList.innerHTML = '<div class="no-rooms">No active rooms</div>';
-        return;
-      }
-
-      var now = Date.now();
-      var hasActiveRooms = false;
-      var index = 0;
-      
-      for (var code in roomsData) {
-        var room = roomsData[code];
-        // Show rooms that were active in the last 5 minutes
-        if (room.lastActive && (now - room.lastActive < 5 * 60 * 1000) && room.offer) {
-          hasActiveRooms = true;
-          
-          // Add room item to list
-          var roomItem = document.createElement('button');
-          roomItem.className = 'active-room-item btn btn-secondary';
-          roomItem.innerHTML = '<span class="room-code">' + code + '</span><span class="room-status">Active</span>';
-          roomItem.addEventListener('click', function(roomCode) {
-            return function() {
-              joinRoom(roomCode);
-            };
-          }(code));
-          activeRoomsList.appendChild(roomItem);
-          
-          // Add radar dot with random position
-          var dot = document.createElement('div');
-          dot.className = 'radar-dot';
-          // Calculate random position within radar (25% to 90% from center)
-          var angle = (index * 137.5) * (Math.PI / 180); // Golden angle for even distribution
-          var radius = 25 + (index % 3) * 25; // 25%, 50%, 75% radius
-          var x = 50 + radius * Math.cos(angle);
-          var y = 50 + radius * Math.sin(angle);
-          dot.style.left = x + '%';
-          dot.style.top = y + '%';
-          dot.style.animationDelay = (index * 0.2) + 's';
-          radarDots.appendChild(dot);
-          
-          index++;
-        }
-      }
-
-      if (!hasActiveRooms) {
-        activeRoomsList.innerHTML = '<div class="no-rooms">No active rooms</div>';
-      }
-    });
+    db.ref('rooms').on('value', function(snap) {
+      roomsSnapshot = snap.val();
+      renderRooms();
+    }, function(err) { console.warn(err); });
+    setInterval(renderRooms, 30000);
   }
 
-  function joinRoom(code) {
-    code = code.toUpperCase().trim();
-    if (code.length !== 6) {
-      showToast('Enter a 6-character code', 'error');
-      return;
-    }
+  function renderRooms() {
+    if (session) return;
+    var list = $('#activeRoomsList');
+    var dots = $('#radarDots');
+    list.textContent = '';
+    dots.textContent = '';
+    var index = 0;
 
-    currentRoom = code;
-    isInitiator = false;
+    Object.keys(roomsSnapshot || {}).forEach(function(code) {
+      var room = roomsSnapshot[code];
+      var count = liveDevices(room);
+      var recent = room.lastSeen && serverNow() - room.lastSeen < LISTED_FOR;
+      if ((!count && !recent) || parseCode(code) !== code) return;
 
-    var roomRef = db.ref('rooms/' + code);
-    roomRef.once('value').then(function(snap) {
-      var roomData = snap.val();
-      if (!roomData || !roomData.offer) {
-        showToast('Room not found', 'error');
-        return;
-      }
+      var item = document.createElement('button');
+      item.className = 'active-room-item btn btn-secondary';
+      item.innerHTML = '<span class="room-code"></span><span class="room-status"></span>';
+      item.querySelector('.room-code').textContent = code;
+      item.querySelector('.room-status').textContent = count ? count + ' device' + (count > 1 ? 's' : '') : 'Waiting';
+      item.addEventListener('click', function() { joinRoom(code); });
+      list.appendChild(item);
 
-      // Update lastActive
-      db.ref('rooms/' + code + '/lastActive').set(Date.now());
-      
-      createPeerConnection();
-      return peerConnection.setRemoteDescription(new RTCSessionDescription(roomData.offer));
-    }).then(function() {
-      return peerConnection.createAnswer();
-    }).then(function(answer) {
-      return peerConnection.setLocalDescription(answer);
-    }).then(function() {
-      return db.ref('rooms/' + currentRoom + '/answer').set({
-        type: peerConnection.localDescription.type,
-        sdp: peerConnection.localDescription.sdp
-      });
-    }).then(function() {
-      // Update lastActive periodically for joiner too
-      var heartbeatInterval = setInterval(function() {
-        if (currentRoom === code) {
-          db.ref('rooms/' + code + '/lastActive').set(Date.now());
-        } else {
-          clearInterval(heartbeatInterval);
-        }
-      }, 10000);
-      
-      db.ref('rooms/' + currentRoom + '/offerCandidates').on('child_added', function(snap) {
-        var candidate = new RTCIceCandidate(snap.val());
-        if (peerConnection) peerConnection.addIceCandidate(candidate);
-      });
-      showRoomInfo(currentRoom);
-      showToast('Joined: ' + currentRoom, 'success');
-    }).catch(function(err) {
-      showToast('Error joining room', 'error');
+      var dot = document.createElement('div');
+      dot.className = 'radar-dot';
+      var angle = (index * 137.5) * (Math.PI / 180);
+      var radius = 12 + (index % 3) * 13;
+      dot.style.left = (50 + radius * Math.cos(angle)) + '%';
+      dot.style.top = (50 + radius * Math.sin(angle)) + '%';
+      dot.style.animationDelay = (index * 0.2) + 's';
+      dots.appendChild(dot);
+      index++;
     });
+
+    if (!index) list.innerHTML = '<div class="no-rooms">No active rooms</div>';
   }
 
   function showRoomInfo(code) {
-    $('#roomInfo').style.display = 'block';
+    $('#roomInfo').style.display = 'flex';
     $('#roomCodeDisplay').textContent = code;
     $('.connection-section').style.display = 'none';
     $('#transferSection').style.display = 'block';
     history.replaceState(null, '', '#' + code);
+    updateQueueDisplay();
+  }
+
+  // Keeps phone screens on while in a room; a sleeping phone drops the connection.
+  function requestWakeLock() {
+    if (!navigator.wakeLock || wakeLock || !session || document.visibilityState !== 'visible') return;
+    navigator.wakeLock.request('screen').then(function(lock) {
+      wakeLock = lock;
+      lock.addEventListener('release', function() { wakeLock = null; });
+    }).catch(function() {});
+  }
+
+  function releaseWakeLock() {
+    if (wakeLock) wakeLock.release().catch(function() {});
+    wakeLock = null;
+  }
+
+  // Back from the background or a network change: check every link right away.
+  function resume() {
+    if (!session || document.visibilityState !== 'visible') return;
+    requestWakeLock();
+    announce(session);
+    Object.keys(peers).forEach(function(id) {
+      var peer = peers[id];
+      var state = peer.pc && peer.pc.connectionState;
+      if (state === 'failed' || state === 'closed' || state === 'disconnected') recover(peer);
+      else if (isOpen(peer)) { peer.lastHeard = Date.now(); sendControl(peer, { type: 'ping' }); pump(peer); }
+      else if (!peer.pc && peer.offerer) connect(peer);
+    });
   }
 
   function openFilePicker() {
@@ -706,23 +1195,20 @@
     });
   }
 
-  function cleanup() {
-    if (dataChannel) { try { dataChannel.close(); } catch(e) {} }
-    if (peerConnection) { try { peerConnection.close(); } catch(e) {} }
-    if (currentRoom) {
-      db.ref('rooms/' + currentRoom).remove().catch(function() {});
-    }
-    peerConnection = null;
-    dataChannel = null;
-    isConnected = false;
-  }
-
-  window.addEventListener('beforeunload', cleanup);
-
   function init() {
     initTheme();
+    disk = openDisk();
     setupUploadZone();
+    db.ref('.info/serverTimeOffset').on('value', function(snap) {
+      serverOffset = snap.val() || 0;
+      renderRooms();
+    });
     listenForActiveRooms();
+
+    // phones cannot pick whole folders
+    if (isIOS() || /Android/.test(navigator.userAgent) || !('webkitdirectory' in document.createElement('input'))) {
+      $('#selectFolderBtn').style.display = 'none';
+    }
 
     $('#themeBtn').addEventListener('click', toggleTheme);
     $('#createRoomBtn').addEventListener('click', createRoom);
@@ -732,15 +1218,19 @@
     });
 
     $('#copyRoomCode').addEventListener('click', function() {
-      var code = $('#roomCodeDisplay').textContent;
-      if (code) navigator.clipboard.writeText(code).then(function() { showToast('Copied!', 'success'); });
+      if (session) copyText(session.code, 'Copied!');
     });
-
     $('#showQRBtn').addEventListener('click', function() { showQRModal(); });
     $('#copyLinkBtn').addEventListener('click', function() {
-      var code = $('#roomCodeDisplay').textContent;
-      if (code) navigator.clipboard.writeText(getShareUrl(code)).then(function() { showToast('Link copied!', 'success'); });
+      if (session) copyText(getShareUrl(session.code), 'Link copied!');
     });
+    if (navigator.share) {
+      $('#shareBtn').style.display = '';
+      $('#shareBtn').addEventListener('click', function() {
+        if (session) navigator.share({ title: 'RootShare', url: getShareUrl(session.code) }).catch(function() {});
+      });
+    }
+    $('#leaveBtn').addEventListener('click', exitToHome);
 
     document.addEventListener('keydown', function(e) {
       if (e.key === 'Escape') {
@@ -749,7 +1239,27 @@
       }
     });
 
-    checkUrlForRoom();
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('online', resume);
+    window.addEventListener('pageshow', resume);
+    window.addEventListener('pagehide', function(e) { if (!e.persisted) leaveOnUnload(); });
+    window.addEventListener('beforeunload', function(e) {
+      var busy = Object.keys(peers).some(function(id) { return peers[id].queue.length || peers[id].receiving; });
+      if (busy) { e.preventDefault(); e.returnValue = ''; }
+    });
+    window.addEventListener('hashchange', function() {
+      if (parseCode(location.hash)) joinRoom(location.hash);
+    });
+
+    // opening a shared link or reloading the page rejoins the room
+    if (parseCode(location.hash)) joinRoom(location.hash);
+  }
+
+  // Closing or reloading a tab says goodbye but keeps the room, so it can be rejoined.
+  function leaveOnUnload() {
+    if (!session) return;
+    Object.keys(peers).forEach(function(id) { sendControl(peers[id], { type: 'bye' }); signal(peers[id], { type: 'bye' }); });
+    session.me.remove();
   }
 
   if (document.readyState === 'loading') {

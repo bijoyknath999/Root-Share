@@ -351,3 +351,15 @@ body {
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--border-hover); }
 ::selection { background: var(--accent-glow); color: var(--text-primary); }
+
+.peer-list { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; justify-content: center; }
+.peer-list:empty { display: none; }
+.peer-chip { font-size: 0.75rem; padding: 4px 10px; border-radius: 20px; border: 1px solid var(--warning); color: var(--text-secondary); }
+.peer-chip.connected { border-color: var(--success); color: var(--success); }
+.transfer-header { gap: 12px; }
+.transfer-name { min-width: 0; overflow-wrap: anywhere; }
+.transfer-status { white-space: nowrap; }
+.transfer-peer { font-size: 0.72rem; color: var(--text-secondary); }
+.transfer-actions a { text-decoration: none; }
+.join-form input { min-width: 0; font-size: 16px; }
+.radar-container { overflow: hidden; border-radius: 50%; }

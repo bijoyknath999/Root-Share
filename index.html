@@ -2,9 +2,9 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>RootShare P2P - Direct File Transfer</title>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=3">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚡</text></svg>">
 </head>
 <body>
@@ -58,7 +58,7 @@
           </button>
           <div class="divider">or</div>
           <div class="join-form">
-            <input type="text" id="roomCodeInput" placeholder="Enter room code" maxlength="6" autocomplete="off">
+            <input type="text" id="roomCodeInput" placeholder="Code or link" autocomplete="off" autocapitalize="characters" spellcheck="false">
             <button id="joinRoomBtn" class="btn btn-secondary">Join</button>
           </div>
         </div>
@@ -109,11 +109,14 @@
           </svg>
           Copy Link
         </button>
+        <button class="btn btn-secondary btn-sm" id="shareBtn" style="display:none">Share</button>
+        <button class="btn btn-secondary btn-sm btn-danger" id="leaveBtn">Leave</button>
       </div>
       <div class="connection-status" id="connectionStatus">
         <span class="status-dot"></span>
-        <span class="status-text">Waiting for peer...</span>
+        <span class="status-text">Waiting for devices...</span>
       </div>
+      <div class="peer-list" id="peerList"></div>
     </div>
 
     <div class="transfer-section" id="transferSection" style="display:none">
@@ -127,7 +130,7 @@
             </svg>
           </div>
           <h2>Drop files here</h2>
-          <p>or click to browse • Any file size</p>
+          <p>or click to browse • Sent to every connected device</p>
           <div class="upload-btn-row">
             <button type="button" class="btn btn-secondary btn-sm" id="selectFilesBtn">Select Files</button>
             <button type="button" class="btn btn-secondary btn-sm" id="selectFolderBtn">Select Folder</button>
@@ -145,8 +148,8 @@
       </div>
       <div class="feature">
         <div class="feature-icon">📦</div>
-        <h3>Any File Size</h3>
-        <p>Transfer files of any size, 20GB+</p>
+        <h3>Multi-Device</h3>
+        <p>Up to 8 phones and computers per room</p>
       </div>
       <div class="feature">
         <div class="feature-icon">🔒</div>
@@ -165,6 +168,6 @@
 
   <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-database-compat.js"></script>
-  <script src="app.js"></script>
+  <script src="app.js?v=3"></script>
 </body>
 </html>
